@@ -1,6 +1,7 @@
 package main
 
 import (
+	"net/http"
 	"slices"
 	"testing"
 
@@ -44,4 +45,46 @@ func TestFilterAndHighlight(t *testing.T) {
 	}
 
 	a.draw() // must not panic with wide runes
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAcceptAllTransport(t *testing.T) {
+	var gotAccept string
+	rt := acceptAllTransport{roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotAccept = r.Header.Get("Accept")
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	if _, err := rt.RoundTrip(req); err != nil {
+		t.Fatal(err)
+	}
+	if gotAccept != "*/*" {
+		t.Fatalf("default Accept: got %q, want %q", gotAccept, "*/*")
+	}
+
+	req2, _ := http.NewRequest(http.MethodGet, "https://example.com", nil)
+	req2.Header.Set("Accept", "application/json")
+	if _, err := rt.RoundTrip(req2); err != nil {
+		t.Fatal(err)
+	}
+	if gotAccept != "application/json" {
+		t.Fatalf("explicit Accept: got %q, want %q", gotAccept, "application/json")
+	}
+}
+
+func TestExtractCSRFAndParseTags(t *testing.T) {
+	html := `<head><meta name="_csrf" content="tok-123_abc"/></head>`
+	if got := extractCSRF(html); got != "tok-123_abc" {
+		t.Fatalf("extractCSRF: got %q", got)
+	}
+	if got := parseTags("API,BETA,KR1"); !slices.Equal(got, []string{"API", "BETA", "KR1"}) {
+		t.Fatalf("parseTags comma: got %v", got)
+	}
+	if got := parseTags("a, b  c"); !slices.Equal(got, []string{"a", "b", "c"}) {
+		t.Fatalf("parseTags mixed: got %v", got)
+	}
 }
