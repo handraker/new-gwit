@@ -32,7 +32,6 @@ type Server struct {
 // gwkit path file
 var (
 	baseDir            = exeDir()
-	kinitPassword      = filepath.Join(baseDir, ".kinit_passwd")
 	serverListJSONFile = filepath.Join(baseDir, "server_list.json")
 )
 
@@ -45,14 +44,13 @@ var (
 		"[ctrl-e]: modify server           [ctrl-c]: quit or close popup window",
 		"[ctrl-l]: load old gw file        [ctrl-r]: reset popup input",
 		"- registered server will be saved when terminated. (server_list.json)",
-		"- make \"~/.kinit_passwd\" to execute kinit automatically.",
 		"- enter a keyword to filter the list.",
 		"- search for hosts, tags, and descriptions using case-insensitive keywords.",
 	}
 )
 
 const (
-	helpRows = 10
+	helpRows = 9
 	topRows  = 3
 	padLen   = 5
 )
@@ -612,13 +610,7 @@ func initServerList() error {
 }
 
 func kinit() {
-	cmd := exec.Command("kinit")
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	if f, err := os.Open(kinitPassword); err == nil {
-		defer f.Close()
-		cmd.Stdin = f
-	}
-	if err := cmd.Run(); err != nil {
+	if err := run("kinit"); err != nil {
 		fmt.Fprintln(os.Stderr, "kinit:", err)
 	}
 }
