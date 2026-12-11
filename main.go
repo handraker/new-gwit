@@ -520,7 +520,32 @@ func decodeJSON(resp *http.Response, err error, v any) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: HTTP %d", resp.Request.URL.Path, resp.StatusCode)
+	}
 	return json.NewDecoder(resp.Body).Decode(v)
+}
+
+type acceptAllTransport struct{ http.RoundTripper }
+
+func (t acceptAllTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Header.Get("Accept") == "" {
+		req = req.Clone(req.Context())
+		req.Header.Set("Accept", "*/*")
+	}
+	return t.RoundTripper.RoundTrip(req)
+}
+
+func extractCSRF(htmlBody string) string {
+	m := regexp.MustCompile(`<meta\s+name="_csrf"\s+content="([^"]+)"`).FindStringSubmatch(htmlBody)
+	if m == nil {
+		return ""
+	}
+	return html.UnescapeString(m[1])
+}
+
+func parseTags(raw string) []string {
+	return strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
 }
 
 // initServerList fetches "my server groups" from tips and writes them to server_list.json.
@@ -536,7 +561,7 @@ func initServerList() error {
 	}
 
 	jar, _ := cookiejar.New(nil)
-	c := &http.Client{Jar: jar}
+	c := &http.Client{Jar: jar, Transport: acceptAllTransport{http.DefaultTransport}}
 	fmt.Println("first page in tips.nhnent.com")
 	resp, err := c.Get("https://tips.nhnent.com")
 	if err != nil {
@@ -547,25 +572,44 @@ func initServerList() error {
 	resp.Body.Close()
 	m := regexp.MustCompile(`action="([^"]*)"`).FindStringSubmatch(page.String())
 	if m == nil {
-		return fmt.Errorf("login form not found in tips.nhnent.com")
+		return fmt.Errorf("login form not found in tips.nhnent.com (status %d)", resp.StatusCode)
 	}
 	loginURL := html.UnescapeString(m[1])
 
 	fmt.Println("login... " + loginURL)
 	resp, err = c.PostForm(loginURL, url.Values{
-		"x":        {"53"},
-		"y":        {"48"},
-		"language": {"ko_KR"},
-		"times":    {"Asia/Seoul:+9"},
-		"username": {strings.TrimSpace(id)},
-		"password": {string(pw)},
+		"language":       {"ko_KR"},
+		"time":           {"Asia/Seoul:+9"},
+		"target":         {resp.Request.URL.Query().Get("redirect_uri")},
+		"nhn_form_login": {"true"},
+		"username":       {strings.TrimSpace(id)},
+		"password":       {string(pw)},
 	})
 	if err != nil {
 		return err
 	}
+	var loginBody bytes.Buffer
+	loginBody.ReadFrom(resp.Body)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Your sso could not be authentication.")
+	if resp.StatusCode != http.StatusOK || resp.Request.URL.Host != "tips.nhnent.com" {
+		title := ""
+		if tm := regexp.MustCompile(`(?is)<title>(.*?)</title>`).FindStringSubmatch(loginBody.String()); tm != nil {
+			title = strings.TrimSpace(tm[1])
+		}
+		return fmt.Errorf("Your sso could not be authentication. (status=%d, url=%s%s, title=%q)",
+			resp.StatusCode, resp.Request.URL.Host, resp.Request.URL.Path, title)
+	}
+
+	csrf := extractCSRF(loginBody.String())
+	if csrf == "" {
+		resp, err = c.Get("https://tips.nhnent.com/serverGroups/my/view")
+		if err != nil {
+			return err
+		}
+		var viewBody bytes.Buffer
+		viewBody.ReadFrom(resp.Body)
+		resp.Body.Close()
+		csrf = extractCSRF(viewBody.String())
 	}
 
 	fmt.Println("Fetching your server list....")
@@ -578,7 +622,15 @@ func initServerList() error {
 			} `json:"data"`
 		} `json:"serverGroupForManagementData"`
 	}
-	resp, err = c.Post("https://tips.nhnent.com/config/serverGroups/my/retrieve", "application/json", bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, "https://tips.nhnent.com/config/server-groups/my/retrieve", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if csrf != "" {
+		req.Header.Set("X-CSRF-TOKEN", csrf)
+	}
+	resp, err = c.Do(req)
 	if err := decodeJSON(resp, err, &groups); err != nil {
 		return err
 	}
@@ -597,12 +649,12 @@ func initServerList() error {
 			} `json:"serverGroupForManagement"`
 		}
 		code := strings.Trim(string(g.ServerGroupCode), `"`)
-		resp, err := c.Get("https://tips.nhnent.com/config/serverGroups/management/" + code + "?formMode=1&pageNum=1&orderFieldName=host_name&orderType=1")
+		resp, err := c.Get("https://tips.nhnent.com/config/server-groups/management/" + code + "?orderFieldName=host_name&orderType=1")
 		if err := decodeJSON(resp, err, &group); err != nil {
 			return err
 		}
 		for _, srv := range group.ServerGroupForManagement.Data.ServerList {
-			result = append(result, &Server{srv.HostName, g.ServiceName, strings.Fields(srv.Tags)})
+			result = append(result, &Server{srv.HostName, g.ServiceName, parseTags(srv.Tags)})
 		}
 		printProgress(i+1, len(list), "Fetch Progress:", "Complete", 50)
 	}
